@@ -1,0 +1,26 @@
+{
+  "name": "dapp-starter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DApp Starter: 多租户 DApp 全栈底座（SIWE 钱包登录 + 链上合约/交易跟踪）",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "pnpm --parallel --filter \"./apps/*\" run dev",
+    "dev:api": "pnpm --filter @dapp-starter/api run dev",
+    "dev:web": "pnpm --filter @dapp-starter/web run dev",
+    "build": "pnpm -r run build",
+    "lint": "pnpm -r run lint",
+    "db:start": "pnpm --filter @dapp-starter/api exec ts-node scripts/start-postgres.ts",
+    "db:generate": "pnpm --filter @dapp-starter/api exec prisma generate",
+    "db:migrate": "pnpm --filter @dapp-starter/api exec prisma migrate dev",
+    "db:seed": "pnpm --filter @dapp-starter/api exec ts-node prisma/seed.ts",
+    "db:role": "pnpm --filter @dapp-starter/api exec ts-node scripts/create-app-role.ts",
+    "db:rls": "pnpm --filter @dapp-starter/api exec ts-node scripts/enable-rls.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,413 @@
+// DApp Starter Prisma Schema —— 多租户 DApp 后端底座
+// 保留 F-U01 的全局身份 + 多租户 RBAC（菜单/角色/邀请/审计）内核，
+// 业务域替换为 Web3：EVM 钱包（SIWE）、受支持链、合约登记、链上交易跟踪。
+//
+// 业务状态机：
+//   Membership:  active -> suspended -> removed
+//   Invitation:  pending -> accepted / revoked / expired
+//   Transaction: submitted -> confirmed / failed
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider          = "postgresql"
+  url               = env("DATABASE_URL")
+  // 预置 shadow 库（owner=dapp_app），使 migrate dev 无需给应用账号 CREATEDB 权限
+  shadowDatabaseUrl = env("DATABASE_SHADOW_URL")
+}
+
+// ==================== 全局身份 ====================
+
+model User {
+  id               String     @id @default(cuid())
+  email            String     @unique
+  passwordHash     String?    @map("password_hash") // 邮箱注册有值；纯 OAuth/钱包用户为空
+  name             String
+  avatarUrl        String?    @map("avatar_url")
+  status           CommonStatus @default(NORMAL)
+  isPlatformAdmin  Boolean    @default(false) @map("is_platform_admin")
+  emailVerifiedAt  DateTime?  @map("email_verified_at")
+  createdAt        DateTime   @default(now()) @map("created_at")
+  updatedAt        DateTime   @updatedAt @map("updated_at")
+
+  oauthAccounts      UserOAuth[]
+  verificationTokens EmailVerificationToken[]
+  passwordResetTokens PasswordResetToken[]
+  memberships        Membership[]
+  invitedList        Invitation[] @relation("InvitedBy")
+  acceptedList       Invitation[] @relation("AcceptedBy")
+  operLogs           OperLog[]    @relation("OperActor")
+  wallets            Wallet[]
+
+  @@map("sys_user")
+}
+
+model UserOAuth {
+  id             String   @id @default(cuid())
+  userId         String   @map("user_id")
+  provider       OAuthProvider
+  providerUserId String   @map("provider_user_id")
+  accessToken    String?  @map("access_token")
+  refreshToken   String?  @map("refresh_token")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerUserId])
+  @@map("sys_user_oauth")
+}
+
+model EmailVerificationToken {
+  id         String    @id @default(cuid())
+  userId     String    @map("user_id")
+  tokenHash  String    @unique @map("token_hash")
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sys_email_verification_token")
+}
+
+model PasswordResetToken {
+  id         String    @id @default(cuid())
+  userId     String    @map("user_id")
+  tokenHash  String    @unique @map("token_hash")
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sys_password_reset_token")
+}
+
+// EVM 钱包：SIWE 登录凭证载体。address 以 EIP-55 校验后统一小写入库；
+// nonce 仅在登录挑战期间有效，验签成功后清空。
+model Wallet {
+  id              String    @id @default(cuid())
+  // 首次发起 SIWE 挑战时尚无用户（nonce 挂在地址上），验签成功开通后回填
+  userId          String?   @map("user_id")
+  address         String    @unique
+  label           String?
+  nonce           String?
+  nonceExpiresAt  DateTime? @map("nonce_expires_at")
+  lastConnectedAt DateTime? @map("last_connected_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("web3_wallet")
+}
+
+// ==================== 租户：组织 / 成员 ====================
+
+model Organization {
+  id        String    @id @default(cuid())
+  name      String
+  slug      String    @unique
+  status    OrgStatus @default(ACTIVE)
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  memberships  Membership[]
+  roles        Role[]
+  invitations  Invitation[]
+  contracts    Contract[]
+  transactions Transaction[]
+  operLogs     OperLog[]
+
+  @@map("org_organization")
+}
+
+model Membership {
+  id             String       @id @default(cuid())
+  organizationId String       @map("organization_id")
+  userId         String       @map("user_id")
+  status         MemberStatus @default(ACTIVE)
+  joinedAt       DateTime     @default(now()) @map("joined_at")
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roles        MembershipRole[]
+
+  @@unique([organizationId, userId])
+  @@index([organizationId, status])
+  @@map("org_membership")
+}
+
+// ==================== RBAC（菜单即权限模板） ====================
+
+model Menu {
+  id        String       @id @default(cuid())
+  parentId  String?      @map("parent_id")
+  name      String       @map("menu_name")
+  type      MenuType     @default(MENU) // DIR 目录 / MENU 菜单 / BUTTON 按钮
+  orderNum  Int          @default(0) @map("order_num")
+  path      String?
+  component String?
+  query     String?
+  routeName String?      @map("route_name")
+  isFrame   Boolean      @default(false) @map("is_frame")
+  isCache   Boolean      @default(false) @map("is_cache")
+  visible   ShowHide     @default(SHOW)
+  status    CommonStatus @default(NORMAL)
+  perms     String? // 权限标识，如 contract:manage
+  icon      String?      @default("#")
+  createdAt DateTime     @default(now()) @map("created_at")
+
+  parent   Menu?    @relation("MenuParent", fields: [parentId], references: [id])
+  children Menu[]   @relation("MenuParent")
+  roles    RoleMenu[]
+
+  @@index([parentId])
+  @@map("sys_menu")
+}
+
+// organizationId=null 为系统模板角色，建组织时克隆为组织角色
+model Role {
+  id             String       @id @default(cuid())
+  organizationId String?      @map("organization_id")
+  name           String
+  key            String       @map("role_key") // OWNER/ADMIN/MEMBER/GUEST 或自定义
+  sort           Int          @default(0)
+  dataScope      DataScope    @default(SELF) @map("data_scope")
+  status         CommonStatus @default(NORMAL)
+  remark         String?
+  createdAt      DateTime     @default(now()) @map("created_at")
+
+  organization Organization?    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  menus        RoleMenu[]
+  memberships  MembershipRole[]
+  invitations  Invitation[]
+
+  @@unique([organizationId, key])
+  @@map("sys_role")
+}
+
+model RoleMenu {
+  roleId String @map("role_id")
+  menuId String @map("menu_id")
+
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  menu Menu @relation(fields: [menuId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, menuId])
+  @@map("sys_role_menu")
+}
+
+model MembershipRole {
+  membershipId String @map("membership_id")
+  roleId       String @map("role_id")
+
+  membership Membership @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([membershipId, roleId])
+  @@index([roleId])
+  @@map("org_membership_role")
+}
+
+// ==================== 邀请 ====================
+
+model Invitation {
+  id             String       @id @default(cuid())
+  organizationId String       @map("organization_id")
+  email          String
+  roleId         String       @map("role_id")
+  tokenHash      String       @unique @map("token_hash")
+  expiresAt      DateTime     @map("expires_at")
+  status         InviteStatus @default(PENDING)
+  invitedById    String       @map("invited_by")
+  acceptedById   String?      @map("accepted_by")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  acceptedAt     DateTime?    @map("accepted_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  role         Role         @relation(fields: [roleId], references: [id])
+  invitedBy    User         @relation("InvitedBy", fields: [invitedById], references: [id])
+  acceptedBy   User?        @relation("AcceptedBy", fields: [acceptedById], references: [id])
+
+  @@index([organizationId, email])
+  @@map("org_invitation")
+}
+
+// ==================== Web3 域：链 / 合约 / 交易 ====================
+
+// 全局链字典（平台级数据，不做组织 RLS；与 sys_menu 同级）
+model Chain {
+  id          String       @id @default(cuid())
+  chainId     Int          @unique @map("chain_id")
+  slug        String       @unique // mainnet / sepolia / base / base-sepolia ...
+  name        String
+  currency    String       @default("ETH")
+  rpcUrl      String?      @map("rpc_url") // 留空走 viem 内置公共 RPC
+  explorerUrl String?      @map("explorer_url")
+  testnet     Boolean      @default(false)
+  sort        Int          @default(0)
+  status      CommonStatus @default(NORMAL)
+  createdAt   DateTime     @default(now()) @map("created_at")
+
+  contracts    Contract[]
+  transactions Transaction[]
+
+  @@map("chain_chain")
+}
+
+// 组织登记的合约（地址 + ABI + 关注标记）。chainId 为 EVM 数值链 ID，外键指向 chain_chain.chain_id
+model Contract {
+  id             String   @id @default(cuid())
+  organizationId String   @map("organization_id")
+  chainId        Int      @map("chain_id")
+  address        String
+  name           String
+  abi            Json?
+  symbol         String?
+  watch          Boolean  @default(true)
+  createdById    String   @map("created_by")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  chain        Chain        @relation(fields: [chainId], references: [chainId])
+  transactions Transaction[]
+
+  @@unique([organizationId, chainId, address])
+  @@index([organizationId])
+  @@map("onchain_contract")
+}
+
+// 组织视角的链上交易记录（可由后端轮询收据刷新状态）
+model Transaction {
+  id             String   @id @default(cuid())
+  organizationId String   @map("organization_id")
+  chainId        Int      @map("chain_id")
+  contractId     String?  @map("contract_id")
+  hash           String
+  fromAddress    String   @map("from_address")
+  toAddress      String?  @map("to_address")
+  functionName   String?  @map("function_name")
+  args           Json?
+  value          BigInt   @default(0)
+  gasUsed        BigInt?  @map("gas_used")
+  gasPrice       BigInt?  @map("gas_price")
+  blockNumber    BigInt?  @map("block_number")
+  status         TxStatus @default(SUBMITTED)
+  failureReason  String?  @map("failure_reason")
+  createdById    String?  @map("created_by")
+  submittedAt    DateTime @default(now()) @map("submitted_at")
+  confirmedAt    DateTime? @map("confirmed_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  chain        Chain        @relation(fields: [chainId], references: [chainId])
+  contract     Contract?    @relation(fields: [contractId], references: [id], onDelete: SetNull)
+
+  @@unique([chainId, hash])
+  @@index([organizationId, submittedAt(sort: Desc)])
+  @@index([status])
+  @@map("onchain_transaction")
+}
+
+// ==================== 日志 / Outbox ====================
+
+// 操作日志（同时承担审计）：actor / 资源 / 前后差异 / trace_id
+model OperLog {
+  id             String   @id @default(cuid())
+  organizationId String   @map("organization_id")
+  actorId        String?  @map("actor_id")
+  title          String
+  businessType   Int      @default(0) @map("business_type") // 0其它 1新增 2修改 3删除 4授权 5状态
+  method         String?
+  requestMethod  String?  @map("request_method")
+  action         String
+  resourceType   String   @map("resource_type")
+  resourceId     String?  @map("resource_id")
+  beforeValue    Json?    @map("before_value")
+  afterValue     Json?    @map("after_value")
+  traceId        String   @map("trace_id")
+  ip             String?
+  status         Int      @default(0) // 0正常 1异常
+  costTime       Int      @default(0) @map("cost_time")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actor        User?         @relation("OperActor", fields: [actorId], references: [id])
+
+  @@index([organizationId, createdAt])
+  @@index([resourceType, resourceId])
+  @@map("sys_oper_log")
+}
+
+model Outbox {
+  id            String    @id @default(cuid())
+  aggregateType String    @map("aggregate_type")
+  aggregateId   String    @map("aggregate_id")
+  eventType     String    @map("event_type")
+  payload       Json
+  status        Int       @default(0)
+  attempts      Int       @default(0)
+  createdAt     DateTime  @default(now()) @map("created_at")
+  processedAt   DateTime? @map("processed_at")
+
+  @@index([status, createdAt])
+  @@map("sys_outbox")
+}
+
+// ==================== 枚举 ====================
+
+enum CommonStatus {
+  NORMAL
+  DISABLED
+}
+
+enum ShowHide {
+  SHOW
+  HIDE
+}
+
+enum MenuType {
+  DIR
+  MENU
+  BUTTON
+}
+
+// 数据权限裁剪后只保留两种：全部数据 / 仅本人
+enum DataScope {
+  ALL
+  SELF
+}
+
+enum OAuthProvider {
+  GOOGLE
+  GITHUB
+}
+
+enum OrgStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum MemberStatus {
+  ACTIVE
+  SUSPENDED
+  REMOVED
+}
+
+enum InviteStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+enum TxStatus {
+  SUBMITTED
+  CONFIRMED
+  FAILED
+}
